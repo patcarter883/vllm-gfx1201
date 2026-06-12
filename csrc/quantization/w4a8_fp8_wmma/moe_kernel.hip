@@ -20,8 +20,20 @@
 // so a WMMA tile of block_m rows reads a single expert's weight slab — that's why
 // the tile's M dimension is block_m (16/32/64), not the dense kernel's BM=256.
 // Padding rows (offs_token >= num_valid) are guarded: their A is staged as fp8
-// zero and their output is not written. The topk-weight scaling + scatter-reduce
-// over the P rows is a separate epilogue (done by the caller / a fused step).
+// zero and their output is not written.
+//
+// FUSED SCATTER (template bool SCATTER): the gemm2 epilogue can write its result
+// directly to the final (M,N) fp32 `output` via an indirect atomicAdd instead of
+// a contiguous (P,N) buffer + a torch scatter-reduce. In scatter mode the
+// activation gather is IDENTITY (src = padded row), and the epilogue does
+//   atomicAdd(&output[(sorted_ids[r]/top_k)*N + n], topk_weights[sorted_ids[r]]
+//             * result * act_scale[r])
+// A token's top_k expert partials live in top_k DIFFERENT blocks (workgroups),
+// so the cross-block accumulation needs atomics; within a block all rows are
+// distinct tokens (a token is never routed to one expert twice) so there is no
+// intra-block collision. Contention is top_k-wide -> atomics are not the
+// bottleneck. fp32 accumulation (matches Marlin use_fp32_reduce). This removes
+// the torch epilogue (where/arange/index_add) and makes the op HIP-graph-safe.
 
 #undef __HIP_NO_HALF_CONVERSIONS__
 #undef __HIP_NO_HALF_OPERATORS__
@@ -97,6 +109,7 @@ __global__ void moe_compute_act_fp8_kernel(
 // grouped v0: scalar golden. One thread per (padded_row, col).
 // ============================================================
 constexpr int MV0_BM = 16, MV0_BN = 16;
+template<bool SCATTER>
 __global__ void moe_gemm_v0_kernel(
     const unsigned char* __restrict__ x_fp8,    // (T, K)
     const float*         __restrict__ act_scales,// (T,)
@@ -106,9 +119,12 @@ __global__ void moe_gemm_v0_kernel(
     const int*           __restrict__ sorted_token_ids, // (P,)
     const int*           __restrict__ expert_ids,       // (P/block_m,)
     const int*           __restrict__ num_tokens_post_padded,
-    __half*              __restrict__ out,       // (P, N)
+    __half*              __restrict__ out,       // (P, N) non-scatter
     int T, int N, int K, int group_size, int top_k, int block_m,
-    int num_valid_tokens) {
+    int num_valid_tokens,
+    float*               __restrict__ output_scatter,  // (M, N) fp32 scatter
+    const float*         __restrict__ topk_weights,    // (M*top_k,) scatter
+    int out_top_k) {
 
     const int row_pad = blockIdx.y * MV0_BM + threadIdx.y;
     const int col = blockIdx.x * MV0_BN + threadIdx.x;
@@ -118,7 +134,7 @@ __global__ void moe_gemm_v0_kernel(
 
     const int offs_token = sorted_token_ids[row_pad];
     if (offs_token >= num_valid_tokens) return;  // padding slot
-    const int src = offs_token / top_k;          // activation row
+    const int src = SCATTER ? row_pad : (offs_token / top_k);  // activation row
     const int e = expert_ids[row_pad / block_m];
 
     const int num_groups = K / group_size;
@@ -149,7 +165,13 @@ __global__ void moe_gemm_v0_kernel(
         }
         acc += gacc * wsc;
     }
-    out[(long)row_pad * N + col] = __float2half(acc * a_scale);
+    if constexpr (SCATTER) {
+        const int token = offs_token / out_top_k;
+        const float w = topk_weights[offs_token];
+        atomicAdd(&output_scatter[(long)token * N + col], w * acc * a_scale);
+    } else {
+        out[(long)row_pad * N + col] = __float2half(acc * a_scale);
+    }
 }
 
 // ============================================================
@@ -163,6 +185,7 @@ constexpr int MV5_BN = 64;
 constexpr int MV5_NFRAG = MV5_BN / 16;     // N-fragments per warp
 constexpr int MV5_MAX_WARPS = 4;           // block_m up to 64
 
+template<bool SCATTER>
 __global__ void __launch_bounds__(MV5_MAX_WARPS * 32) moe_gemm_v5_kernel(
     const unsigned char* __restrict__ x_fp8,
     const float*         __restrict__ act_scales,
@@ -172,9 +195,12 @@ __global__ void __launch_bounds__(MV5_MAX_WARPS * 32) moe_gemm_v5_kernel(
     const int*           __restrict__ sorted_token_ids,
     const int*           __restrict__ expert_ids,
     const int*           __restrict__ num_tokens_post_padded,
-    __half*              __restrict__ out,
+    __half*              __restrict__ out,       // (P, N) non-scatter
     int T, int N, int K, int group_size, int top_k, int block_m,
-    int num_valid_tokens) {
+    int num_valid_tokens,
+    float*               __restrict__ output_scatter,  // (M, N) fp32 scatter
+    const float*         __restrict__ topk_weights,    // (M*top_k,) scatter
+    int out_top_k) {
 
     const int block_idx = blockIdx.y;          // one moe_align block (one expert)
     const int row0 = block_idx * block_m;      // first padded row
@@ -206,9 +232,6 @@ __global__ void __launch_bounds__(MV5_MAX_WARPS * 32) moe_gemm_v5_kernel(
     // A_tile: block_m rows; B_tile: MV5_BN cols. Sized for max block_m=64.
     __shared__ unsigned char A_tile[64 * (MAX_GROUP_SIZE + LDS_PAD)];
     __shared__ unsigned char B_tile[MV5_BN * (MAX_GROUP_SIZE + LDS_PAD)];
-    // Per-warp source token row for this M-subtile's 16 rows (gathered once/group
-    // is wasteful; gather once up front into LDS-free regs is hard with 16 rows
-    // per warp split across lanes — instead recompute per stage from sorted ids).
 
     float running[MV5_NFRAG][8];
     #pragma unroll
@@ -227,7 +250,7 @@ __global__ void __launch_bounds__(MV5_MAX_WARPS * 32) moe_gemm_v5_kernel(
             unsigned int v = 0u;
             const int offs_token = sorted_token_ids[row0 + r];
             if (offs_token < num_valid_tokens) {
-                const int src = offs_token / top_k;
+                const int src = SCATTER ? (row0 + r) : (offs_token / top_k);
                 v = *reinterpret_cast<const unsigned int*>(&x_fp8[(long)src * K + k0 + k]);
             }
             *reinterpret_cast<unsigned int*>(&A_tile[r * LDSBK + k]) = v;
@@ -282,7 +305,8 @@ __global__ void __launch_bounds__(MV5_MAX_WARPS * 32) moe_gemm_v5_kernel(
         __syncthreads();
     }
 
-    // ---- epilogue: per-row act scale, write out at padded rows (guarded) ----
+    // ---- epilogue: per-row act scale, then write (non-scatter) or indirect
+    //      atomicAdd scatter to the final (M,N) output (guarded at padding). ----
     #pragma unroll
     for (int ee = 0; ee < 8; ++ee) {
         const int r = warp_id * WMMA_DIM + frag_row0 + ee;
@@ -290,20 +314,79 @@ __global__ void __launch_bounds__(MV5_MAX_WARPS * 32) moe_gemm_v5_kernel(
         const int row_pad = row0 + r;
         const int offs_token = sorted_token_ids[row_pad];
         if (offs_token >= num_valid_tokens) continue;
-        const int src = offs_token / top_k;
+        const int src = SCATTER ? row_pad : (offs_token / top_k);
         const float asc = act_scales[src];
-        #pragma unroll
-        for (int f = 0; f < MV5_NFRAG; ++f) {
-            const int abs_n = block_n + f * WMMA_DIM + frag_col;
-            if (abs_n < N)
-                out[(long)row_pad * N + abs_n] = __float2half(running[f][ee] * asc);
+        if constexpr (SCATTER) {
+            const int token = offs_token / out_top_k;
+            const float w = topk_weights[offs_token];
+            #pragma unroll
+            for (int f = 0; f < MV5_NFRAG; ++f) {
+                const int abs_n = block_n + f * WMMA_DIM + frag_col;
+                if (abs_n < N)
+                    atomicAdd(&output_scatter[(long)token * N + abs_n],
+                              w * running[f][ee] * asc);
+            }
+        } else {
+            #pragma unroll
+            for (int f = 0; f < MV5_NFRAG; ++f) {
+                const int abs_n = block_n + f * WMMA_DIM + frag_col;
+                if (abs_n < N)
+                    out[(long)row_pad * N + abs_n] = __float2half(running[f][ee] * asc);
+            }
         }
+    }
+}
+
+// shared body for both launchers: act-fp8-quant then the grouped GEMM. SCATTER
+// selects the epilogue. For non-scatter, output_scatter/topk_weights are null.
+template<bool SCATTER>
+static void run_moe_gemm(
+    const at::Tensor& x, const at::Tensor& w_packed, const at::Tensor& scales,
+    const int* wz, const at::Tensor& sorted_token_ids,
+    const at::Tensor& expert_ids, const at::Tensor& num_tokens_post_padded,
+    __half* out, int N, int num_valid_tokens, int top_k, int block_m,
+    int version, float* output_scatter, const float* topk_weights,
+    int out_top_k) {
+    const int T = x.size(0);
+    const int K = x.size(1);
+    const int group_size = K / scales.size(2);
+    const int P = sorted_token_ids.size(0);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto x_fp8 = at::empty({T, K}, x.options().dtype(at::kByte));
+    auto act_scales = at::empty({T}, x.options().dtype(at::kFloat));
+    moe_compute_act_fp8_kernel<<<dim3(T), dim3(ACTQUANT_BLOCK), 0, stream>>>(
+        reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
+        x_fp8.data_ptr<unsigned char>(), act_scales.data_ptr<float>(), T, K);
+
+    const __half* wsc = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>());
+    const int* sti = sorted_token_ids.data_ptr<int>();
+    const int* eid = expert_ids.data_ptr<int>();
+    const int* ntp = num_tokens_post_padded.data_ptr<int>();
+    const unsigned char* xf = x_fp8.data_ptr<unsigned char>();
+    const float* asc = act_scales.data_ptr<float>();
+    const int* wq = w_packed.data_ptr<int>();
+
+    if (version == 5) {
+        dim3 block(MV5_MAX_WARPS * 32);
+        dim3 grid((N + MV5_BN - 1) / MV5_BN, P / block_m);
+        moe_gemm_v5_kernel<SCATTER><<<grid, block, 0, stream>>>(
+            xf, asc, wq, wsc, wz, sti, eid, ntp, out, T, N, K, group_size,
+            top_k, block_m, num_valid_tokens, output_scatter, topk_weights,
+            out_top_k);
+    } else {
+        dim3 block(MV0_BN, MV0_BM);
+        dim3 grid((N + MV0_BN - 1) / MV0_BN, (P + MV0_BM - 1) / MV0_BM);
+        moe_gemm_v0_kernel<SCATTER><<<grid, block, 0, stream>>>(
+            xf, asc, wq, wsc, wz, sti, eid, ntp, out, T, N, K, group_size,
+            top_k, block_m, num_valid_tokens, output_scatter, topk_weights,
+            out_top_k);
     }
 }
 
 }  // namespace w4a8_fp8_moe
 
-// =================== Host launcher ===================
+// =================== Host launchers ===================
 void launch_mmq_fp8_moe_gemm_gfx1201(
     const at::Tensor& x,                 // (T, K) fp16
     const at::Tensor& w_packed,          // (E, N, K/8) int32
@@ -316,50 +399,55 @@ void launch_mmq_fp8_moe_gemm_gfx1201(
     int64_t top_k, int64_t block_m, int64_t version) {
 
     using namespace w4a8_fp8_moe;
-    const int T = x.size(0);
-    const int K = x.size(1);
     const int N = w_packed.size(1);
-    const int group_size = K / scales.size(2);
-    const int P = sorted_token_ids.size(0);
-    const int num_valid_tokens = T * (int)top_k;
-
+    const int num_valid_tokens = x.size(0) * (int)top_k;
+    const int group_size = x.size(1) / scales.size(2);
     TORCH_CHECK(group_size % WMMA_DIM == 0 && group_size <= MAX_GROUP_SIZE,
                 "group_size must be mult of 16 and <=128; got ", group_size);
-
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-
-    auto x_fp8 = at::empty({T, K}, x.options().dtype(at::kByte));
-    auto act_scales = at::empty({T}, x.options().dtype(at::kFloat));
-    moe_compute_act_fp8_kernel<<<dim3(T), dim3(ACTQUANT_BLOCK), 0, stream>>>(
-        reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
-        x_fp8.data_ptr<unsigned char>(), act_scales.data_ptr<float>(), T, K);
-
-    const int* wz = (w_zeros.defined() && w_zeros.numel() > 0)
-                    ? w_zeros.data_ptr<int>() : nullptr;
-
-    if (version == 5) {
+    if (version == 5)
         TORCH_CHECK(block_m % WMMA_DIM == 0 && block_m <= 64,
                     "v5 block_m must be mult of 16 and <=64; got ", block_m);
-        dim3 block(MV5_MAX_WARPS * 32);
-        dim3 grid((N + MV5_BN - 1) / MV5_BN, P / (int)block_m);
-        moe_gemm_v5_kernel<<<grid, block, 0, stream>>>(
-            x_fp8.data_ptr<unsigned char>(), act_scales.data_ptr<float>(),
-            w_packed.data_ptr<int>(),
-            reinterpret_cast<const __half*>(scales.data_ptr<at::Half>()), wz,
-            sorted_token_ids.data_ptr<int>(), expert_ids.data_ptr<int>(),
-            num_tokens_post_padded.data_ptr<int>(),
-            reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-            T, N, K, group_size, (int)top_k, (int)block_m, num_valid_tokens);
-    } else {
-        dim3 block(MV0_BN, MV0_BM);
-        dim3 grid((N + MV0_BN - 1) / MV0_BN, (P + MV0_BM - 1) / MV0_BM);
-        moe_gemm_v0_kernel<<<grid, block, 0, stream>>>(
-            x_fp8.data_ptr<unsigned char>(), act_scales.data_ptr<float>(),
-            w_packed.data_ptr<int>(),
-            reinterpret_cast<const __half*>(scales.data_ptr<at::Half>()), wz,
-            sorted_token_ids.data_ptr<int>(), expert_ids.data_ptr<int>(),
-            num_tokens_post_padded.data_ptr<int>(),
-            reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-            T, N, K, group_size, (int)top_k, (int)block_m, num_valid_tokens);
-    }
+    const int* wz = (w_zeros.defined() && w_zeros.numel() > 0)
+                    ? w_zeros.data_ptr<int>() : nullptr;
+    run_moe_gemm</*SCATTER=*/false>(
+        x, w_packed, scales, wz, sorted_token_ids, expert_ids,
+        num_tokens_post_padded,
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), N,
+        num_valid_tokens, (int)top_k, (int)block_m, (int)version,
+        /*output_scatter=*/nullptr, /*topk_weights=*/nullptr, /*out_top_k=*/0);
+}
+
+// Fused gemm2 + topk-weight + indirect atomic scatter into the final (M,N) fp32
+// output. `x` = the (P, inter) post-activation buffer (identity-gathered),
+// `sorted_token_ids` = the gemm1 (token,slot) ids (for token = id/top_k + the
+// per-slot topk weight), `output` = pre-zeroed (M, N) fp32 accumulator.
+void launch_mmq_fp8_moe_gemm_scatter_gfx1201(
+    const at::Tensor& x,                 // (P, K=inter) fp16
+    const at::Tensor& w_packed,          // (E, N=hidden, K/8) int32
+    const at::Tensor& scales,            // (E, N, K/group) fp16
+    const at::Tensor& w_zeros,           // (E, N/8, K/group) int32 or empty
+    const at::Tensor& sorted_token_ids,  // (P,) int32 (gemm1 ids)
+    const at::Tensor& expert_ids,        // (P/block_m,) int32
+    const at::Tensor& num_tokens_post_padded,  // (1,) int32
+    const at::Tensor& topk_weights,      // (M*top_k,) fp32
+    at::Tensor& output,                  // (M, N) fp32, pre-zeroed
+    int64_t top_k, int64_t block_m, int64_t version) {
+
+    using namespace w4a8_fp8_moe;
+    const int N = w_packed.size(1);
+    const int M = output.size(0);
+    const int num_valid_tokens = M * (int)top_k;
+    const int group_size = x.size(1) / scales.size(2);
+    TORCH_CHECK(group_size % WMMA_DIM == 0 && group_size <= MAX_GROUP_SIZE,
+                "group_size must be mult of 16 and <=128; got ", group_size);
+    if (version == 5)
+        TORCH_CHECK(block_m % WMMA_DIM == 0 && block_m <= 64,
+                    "v5 block_m must be mult of 16 and <=64; got ", block_m);
+    const int* wz = (w_zeros.defined() && w_zeros.numel() > 0)
+                    ? w_zeros.data_ptr<int>() : nullptr;
+    run_moe_gemm</*SCATTER=*/true>(
+        x, w_packed, scales, wz, sorted_token_ids, expert_ids,
+        num_tokens_post_padded, /*out=*/nullptr, N, num_valid_tokens,
+        (int)top_k, (int)block_m, (int)version,
+        output.data_ptr<float>(), topk_weights.data_ptr<float>(), (int)top_k);
 }

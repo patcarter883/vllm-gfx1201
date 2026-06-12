@@ -68,6 +68,16 @@ def _moe_version() -> int:
     return int(os.environ.get("VLLM_ROCM_W4A8_FP8_WMMA_MOE_VERSION", "5"))
 
 
+def _moe_min_m() -> int:
+    """M-adaptive dispatch threshold: route batches with M < this to the stock
+    Triton MoE (decode regime, where our padded-sorted grouped op pays an ~8x
+    block-padding penalty at low occupancy + a torch-level scatter), and use our
+    FP8-WMMA grouped op only for M >= this (large-M prefill, compute-bound, ~12%
+    padding waste, where we win). Mirrors the dense path's crossover so the MoE
+    pathway is always >= stock. Tunable; 0 forces our op for all M."""
+    return int(os.environ.get("VLLM_ROCM_W4A8_FP8_WMMA_MOE_MIN_M", "512"))
+
+
 def _choose_block_m(M: int, top_k: int, num_experts: int) -> int:
     """moe_align block size = our v5 tile M (16/32/64). Pick the smallest that
     keeps per-expert occupancy reasonable, mirroring fused_marlin_moe's heuristic
@@ -311,26 +321,19 @@ def _run_grouped_moe(x, w1, w2, w1_s, w2_s, w1_zp, w2_zp,
     buf2 = torch.empty((P, act_dim), dtype=torch.float16, device=dev)
     apply_moe_activation(activation, buf2, out1)
 
-    # gemm2 (w2): identity-gather (each padded row is its own activation, so
-    # top_k=1 and the gather index = row). Real rows: sorted_ids < num_valid AND
-    # row < ntp; others get sentinel >= P so the op skips them.
-    num_valid = M * top_k
-    row_idx = torch.arange(P, dtype=torch.int32, device=dev)
-    valid = (sorted_ids < num_valid) & (row_idx < ntp)
-    ident = torch.where(
-        valid, row_idx, torch.full((P,), P, dtype=torch.int32, device=dev))
-    out2 = mmq(buf2, w2, w2_s, ident, expert_ids, ntp,
-               1, block_m, version=version, w_zeros=w2_zp)
-
-    # scatter-reduce over tokens, weighted by topk_weights, fp32 accumulate
-    slots = sorted_ids[valid].long()
-    tokens = slots // top_k
-    contrib = out2[valid].to(torch.float32)
-    if not apply_router_weight_on_input:
-        w = topk_weights.reshape(-1)[slots].to(torch.float32).unsqueeze(1)
-        contrib = contrib * w
+    # gemm2 (w2) + topk-weight + scatter-reduce, FUSED into the op epilogue:
+    # one kernel identity-gathers buf2[r], computes the gemm2 row, and atomicAdds
+    # topk_weights[sorted_ids[r]] * row into acc[sorted_ids[r]//top_k]. No (P,N)
+    # materialise, no torch where/arange/index_add -> static signature, HIP-graph
+    # safe. The op handles validity (sorted_ids < M*top_k, row < ntp) internally.
+    if apply_router_weight_on_input:
+        tw_flat = torch.ones(M * top_k, dtype=torch.float32, device=dev)
+    else:
+        tw_flat = topk_weights.reshape(-1).to(torch.float32).contiguous()
     acc = torch.zeros((M, K), dtype=torch.float32, device=dev)
-    acc.index_add_(0, tokens, contrib)
+    w4a8_fp8_wmma.mmq_fp8_moe_gemm_scatter(
+        buf2.contiguous(), w2, w2_s, sorted_ids, expert_ids, ntp, tw_flat, acc,
+        top_k, block_m, version=version, w_zeros=w2_zp)
     return acc.to(out_dtype)
 
 
@@ -775,10 +778,17 @@ def register_moe_wna16(verbose: bool = True) -> bool:
         if not getattr(self, "_w4a8_wna16", False):
             return _orig_apply(self, layer, x, topk_weights, topk_ids,
                                shared_experts, shared_experts_input)
+        x2 = x.reshape(-1, x.shape[-1])
+        # M-adaptive dispatch: small-M (decode) -> stock Triton MoE (our
+        # padded-sorted op pays an ~8x block-padding penalty there). Safe because
+        # this hook keeps the original uint8 weights (the int32 conversion is a
+        # zero-copy view), so _orig_apply still has what it needs.
+        if x2.size(0) < _moe_min_m():
+            return _orig_apply(self, layer, x, topk_weights, topk_ids,
+                               shared_experts, shared_experts_input)
         act = layer.activation
         if not isinstance(act, MoEActivation):
             act = MoEActivation.from_str(str(act))
-        x2 = x.reshape(-1, x.shape[-1])
         out = _run_grouped_moe(
             x2, layer._w4a8_w13, layer._w4a8_w2, layer._w4a8_w13s,
             layer._w4a8_w2s, layer._w4a8_w13z, layer._w4a8_w2z,

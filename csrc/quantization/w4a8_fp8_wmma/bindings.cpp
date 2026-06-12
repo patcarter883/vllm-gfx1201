@@ -37,6 +37,20 @@ void launch_mmq_fp8_moe_gemm_gfx1201(
     int64_t block_m,
     int64_t version);
 
+void launch_mmq_fp8_moe_gemm_scatter_gfx1201(
+    const at::Tensor& x,
+    const at::Tensor& w_packed,
+    const at::Tensor& scales,
+    const at::Tensor& w_zeros,
+    const at::Tensor& sorted_token_ids,
+    const at::Tensor& expert_ids,
+    const at::Tensor& num_tokens_post_padded,
+    const at::Tensor& topk_weights,
+    at::Tensor& output,
+    int64_t top_k,
+    int64_t block_m,
+    int64_t version);
+
 namespace {
 
 constexpr int64_t kPackFactor = 8;
@@ -137,6 +151,70 @@ at::Tensor mmq_fp8_moe_gemm_forward(
     return out;
 }
 
+// Fused gemm2 + topk-weight + indirect atomic scatter. `x` is the (P, inter)
+// post-activation buffer; the result is accumulated IN PLACE into the caller's
+// pre-zeroed (M, N) fp32 `output` (one row per real token). No (P,N) materialise,
+// no torch scatter. `sorted_token_ids` are the gemm1 (token,slot) ids.
+void mmq_fp8_moe_gemm_scatter_forward(
+    const at::Tensor& x,
+    const at::Tensor& w_packed,
+    const at::Tensor& scales,
+    const at::Tensor& w_zeros,
+    const at::Tensor& sorted_token_ids,
+    const at::Tensor& expert_ids,
+    const at::Tensor& num_tokens_post_padded,
+    const at::Tensor& topk_weights,
+    at::Tensor& output,
+    int64_t top_k,
+    int64_t block_m,
+    int64_t version) {
+
+    TORCH_CHECK(x.is_cuda() && w_packed.is_cuda() && scales.is_cuda(),
+                "x, w_packed, scales must be CUDA");
+    TORCH_CHECK(x.scalar_type() == at::kHalf, "x must be fp16");
+    TORCH_CHECK(w_packed.scalar_type() == at::kInt, "w_packed must be int32");
+    TORCH_CHECK(scales.scalar_type() == at::kHalf, "scales must be fp16");
+    TORCH_CHECK(x.dim() == 2, "x must be (P, K)");
+    TORCH_CHECK(w_packed.dim() == 3 && scales.dim() == 3,
+                "w_packed (E,N,K/8) and scales (E,N,K/group) must be 3D");
+    TORCH_CHECK(sorted_token_ids.scalar_type() == at::kInt &&
+                expert_ids.scalar_type() == at::kInt &&
+                num_tokens_post_padded.scalar_type() == at::kInt,
+                "routing tensors must be int32");
+    TORCH_CHECK(topk_weights.scalar_type() == at::kFloat &&
+                output.scalar_type() == at::kFloat,
+                "topk_weights and output must be fp32");
+    TORCH_CHECK(x.is_contiguous() && w_packed.is_contiguous() &&
+                scales.is_contiguous() && topk_weights.is_contiguous() &&
+                output.is_contiguous(),
+                "x, w_packed, scales, topk_weights, output must be contiguous");
+    TORCH_CHECK(output.dim() == 2 && output.size(1) == w_packed.size(1),
+                "output must be (M, N) with N=", w_packed.size(1));
+
+    const int64_t K = x.size(1);
+    const int64_t N = w_packed.size(1);
+    const int64_t P = sorted_token_ids.size(0);
+    const int64_t M = output.size(0);
+    TORCH_CHECK(w_packed.size(2) * kPackFactor == K,
+                "w_packed last dim must be K/8=", K / kPackFactor);
+    TORCH_CHECK(P % block_m == 0, "P=", P, " not divisible by block_m=", block_m);
+    TORCH_CHECK(expert_ids.size(0) == P / block_m,
+                "expert_ids must have P/block_m=", P / block_m, " entries");
+    TORCH_CHECK(topk_weights.numel() == M * top_k,
+                "topk_weights must have M*top_k=", M * top_k, " entries");
+    TORCH_CHECK(version == 0 || version == 5, "moe version must be 0 or 5");
+
+    if (w_zeros.defined() && w_zeros.numel() > 0) {
+        TORCH_CHECK(w_zeros.scalar_type() == at::kInt && w_zeros.dim() == 3 &&
+                    w_zeros.size(1) * 8 == N && w_zeros.size(2) == scales.size(2),
+                    "w_zeros must be (E, N/8, K/group) int32");
+    }
+
+    launch_mmq_fp8_moe_gemm_scatter_gfx1201(
+        x, w_packed, scales, w_zeros, sorted_token_ids, expert_ids,
+        num_tokens_post_padded, topk_weights, output, top_k, block_m, version);
+}
+
 }  // namespace
 
 TORCH_LIBRARY(w4a8_fp8_wmma, m) {
@@ -144,11 +222,16 @@ TORCH_LIBRARY(w4a8_fp8_wmma, m) {
     m.def("mmq_fp8_moe_gemm(Tensor x, Tensor w_packed, Tensor scales, Tensor w_zeros, "
           "Tensor sorted_token_ids, Tensor expert_ids, Tensor num_tokens_post_padded, "
           "int top_k, int block_m, int version) -> Tensor");
+    m.def("mmq_fp8_moe_gemm_scatter(Tensor x, Tensor w_packed, Tensor scales, "
+          "Tensor w_zeros, Tensor sorted_token_ids, Tensor expert_ids, "
+          "Tensor num_tokens_post_padded, Tensor topk_weights, Tensor(a!) output, "
+          "int top_k, int block_m, int version) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(w4a8_fp8_wmma, CUDA, m) {
     m.impl("mmq_fp8_gemm", &mmq_fp8_gemm_forward);
     m.impl("mmq_fp8_moe_gemm", &mmq_fp8_moe_gemm_forward);
+    m.impl("mmq_fp8_moe_gemm_scatter", &mmq_fp8_moe_gemm_scatter_forward);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
