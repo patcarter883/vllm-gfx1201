@@ -442,6 +442,13 @@ class MoeWNA16Method(FusedMoEMethodBase):
 
             device = get_tp_group().device
             tp_rank = get_tensor_model_parallel_rank()
+            # RoutedExperts (the current MoE expert container) does not expose a
+            # `tp_size` attribute like the legacy FusedMoE layer did; it lives on
+            # its moe_config. Fall back to that so the AWQ/GPTQ MoE WNA16 path
+            # works for RoutedExperts-based models (e.g. Qwen3.5 MoE).
+            tp_size = getattr(layer, "tp_size", None)
+            if tp_size is None:
+                tp_size = layer.moe_config.tp_size
             loaded_weight = loaded_weight.to(device)
             shard_size = layer.intermediate_size_per_partition
 
@@ -480,7 +487,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 )
 
             if "w13_qzeros" in weight_name:
-                tensor = loaded_weight.view(layer.tp_size, -1, loaded_weight.size(1))[
+                tensor = loaded_weight.view(tp_size, -1, loaded_weight.size(1))[
                     tp_rank
                 ]
                 if shard_id == "w1":
@@ -490,7 +497,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 return True if return_success else None
             elif "w2_qzeros" in weight_name:
                 param.data[expert_id] = loaded_weight.view(
-                    loaded_weight.size(0), layer.tp_size, -1
+                    loaded_weight.size(0), tp_size, -1
                 )[:, tp_rank]
                 return True if return_success else None
             else:
