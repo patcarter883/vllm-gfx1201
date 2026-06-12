@@ -331,6 +331,23 @@ def _run_grouped_moe(x, w1, w2, w1_s, w2_s, w1_zp, w2_zp,
     if out_dtype is None:
         out_dtype = x.dtype
 
+    # Bounded-memory chunking: the padded-sorted scratch (out1/buf2) is O(M*top_k),
+    # which can spike past the KV-cache budget at large M -- e.g. vLLM's startup
+    # memory-profiling dummy run at max_num_batched_tokens. Process tokens in chunks
+    # so peak scratch is O(chunk*top_k) regardless of M. No-op when M <= chunk (the
+    # engaged decode/mid-M regime). Skipped for router-weight-on-input (top_k==1,
+    # tiny scratch, and the weight is already folded into x).
+    chunk = int(os.environ.get("VLLM_ROCM_W4A8_FP8_WMMA_MOE_APPLY_CHUNK", "4096"))
+    if chunk and M > chunk and not apply_router_weight_on_input:
+        out = torch.empty((M, K), dtype=out_dtype, device=dev)
+        for lo in range(0, M, chunk):
+            hi = min(lo + chunk, M)
+            out[lo:hi] = _run_grouped_moe(
+                x[lo:hi], w1, w2, w1_s, w2_s, w1_zp, w2_zp,
+                topk_weights[lo:hi], topk_ids[lo:hi], activation,
+                global_num_experts, expert_map, False, version, out_dtype)
+        return out
+
     # The op requires fp16 scales; convert defensively (no-op if already fp16).
     if w1_s.dtype != torch.float16:
         w1_s = w1_s.to(torch.float16)
