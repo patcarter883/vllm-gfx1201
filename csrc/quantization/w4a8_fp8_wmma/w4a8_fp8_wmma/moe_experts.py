@@ -33,6 +33,7 @@ Weight layout: AWQ MoE weights arrive packed-along-output with AWQ bit order.
 ``zeros (E, N//8, K//group)`` int32 — the same convention the dense AWQ path was
 validated against (``_convert_awq_to_standard_format`` + the AutoGPTQ repack).
 """
+import json
 import logging
 import os
 
@@ -76,6 +77,49 @@ def _moe_min_m() -> int:
     + dynamic LDS) shows we beat stock moe_wna16 at M>=64 (~0.84-0.98x) and only
     lose at very small decode batches (M<=32)."""
     return int(os.environ.get("VLLM_ROCM_W4A8_FP8_WMMA_MOE_MIN_M", "64"))
+
+
+# --------------------------------------------------------------------------- #
+# M-adaptive dispatch via an AOT crossover cache (offline-tuned, O(1) lookup).
+# moe_crossover_cache.json: "E,hidden,inter,group,top_k" -> [lo, hi] (the M-window
+# where our op beats stock moe_wna16) or null (never). Unknown shape -> stock, so
+# the MoE pathway is ALWAYS >= stock (no regression). Tuned by tune_moe_crossover.py.
+# --------------------------------------------------------------------------- #
+_MOE_XOVER = None
+
+
+def _moe_crossover_for(E, hidden, inter, group, top_k):
+    global _MOE_XOVER
+    if _MOE_XOVER is None:
+        path = os.environ.get(
+            "VLLM_ROCM_W4A8_FP8_WMMA_MOE_CACHE",
+            os.path.join(os.path.dirname(__file__), "moe_crossover_cache.json"))
+        try:
+            with open(path) as f:
+                _MOE_XOVER = json.load(f)
+        except (OSError, ValueError):
+            _MOE_XOVER = {}
+    return _MOE_XOVER.get(f"{E},{hidden},{inter},{group},{top_k}")
+
+
+def _moe_should_engage(M, w13_op, w2_op, w13_s, topk_ids) -> bool:
+    """Whether to run our grouped op (vs falling back to stock) for this batch.
+    Env VLLM_ROCM_W4A8_FP8_WMMA_MOE_MIN_M forces a simple M>=threshold (tuning /
+    forcing). Otherwise consult the AOT crossover cache for this exact (sharded)
+    expert shape: engage iff lo<=M<=hi; unknown shape -> stock (never regress)."""
+    env = os.environ.get("VLLM_ROCM_W4A8_FP8_WMMA_MOE_MIN_M")
+    if env is not None:
+        return M >= int(env)
+    E = w13_op.size(0)
+    hidden = w2_op.size(1)
+    inter = w2_op.size(2) * 8
+    top_k = topk_ids.size(1)
+    group = hidden // w13_s.size(2)
+    win = _moe_crossover_for(E, hidden, inter, group, top_k)
+    if not win:
+        return False
+    # list of proven-winning [lo, hi] intervals; engage iff M lands in one.
+    return any(lo <= M <= hi for lo, hi in win)
 
 
 def _choose_block_m(M: int, top_k: int, num_experts: int) -> int:
@@ -781,11 +825,13 @@ def register_moe_wna16(verbose: bool = True) -> bool:
             return _orig_apply(self, layer, x, topk_weights, topk_ids,
                                shared_experts, shared_experts_input)
         x2 = x.reshape(-1, x.shape[-1])
-        # M-adaptive dispatch: small-M (decode) -> stock Triton MoE (our
-        # padded-sorted op pays an ~8x block-padding penalty there). Safe because
-        # this hook keeps the original uint8 weights (the int32 conversion is a
-        # zero-copy view), so _orig_apply still has what it needs.
-        if x2.size(0) < _moe_min_m():
+        # M-adaptive dispatch via the AOT crossover cache: engage our op only in
+        # the proven-winning M-window for this exact (TP-sharded) expert shape;
+        # otherwise fall back to stock (decode + un-tuned shapes stay >= stock).
+        # Safe because this hook keeps the original uint8 weights (the int32
+        # conversion is a zero-copy view), so _orig_apply still has what it needs.
+        if not _moe_should_engage(x2.size(0), layer._w4a8_w13, layer._w4a8_w2,
+                                  layer._w4a8_w13s, topk_ids):
             return _orig_apply(self, layer, x, topk_weights, topk_ids,
                                shared_experts, shared_experts_input)
         act = layer.activation

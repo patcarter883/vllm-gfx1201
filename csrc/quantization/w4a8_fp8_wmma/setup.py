@@ -37,7 +37,7 @@ setup(
         "v0 scalar fp8 reference; v1 WMMA is on-device work-in-progress."
     ),
     packages=find_packages(),
-    package_data={"w4a8_fp8_wmma": ["crossover_cache.json"]},
+    package_data={"w4a8_fp8_wmma": ["crossover_cache.json", "moe_crossover_cache.json"]},
     include_package_data=True,
     ext_modules=[
         CUDAExtension(
