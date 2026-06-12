@@ -105,9 +105,12 @@ def is_aiter_found_and_supported() -> bool:
     VLLM_ROCM_USE_AITER=0, while preventing unwanted JIT warnings for auto-discovery.
     """
     if current_platform.is_rocm() and IS_AITER_FOUND:
-        from vllm.platforms.rocm import on_gfx1201, on_mi3xx
+        from vllm.platforms.rocm import on_gfx1200, on_gfx1201, on_mi3xx
 
-        return on_mi3xx() or on_gfx1201()
+        # Both RDNA4 dies (gfx1200 Navi44 / gfx1201 Navi48) share the ISA the
+        # gfx1201 enablement targets; gate aiter on either. Not on_gfx12x(),
+        # which would also claim the untested gfx1250.
+        return on_mi3xx() or on_gfx1201() or on_gfx1200()
     return False
 
 
