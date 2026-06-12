@@ -67,4 +67,13 @@ def register(verbose: bool = True) -> bool:
         if verbose:
             print(f"[w4a8_fp8_wmma] CT MoE hook not installed: {e}")
 
+    # MoeWNA16 MoE (the AWQ/GPTQ WNA16 fallback path; what Qwen3.6-35B-A3B takes
+    # on gfx1201). Separate try/except.
+    try:
+        from w4a8_fp8_wmma.moe_experts import register_moe_wna16
+        register_moe_wna16(verbose=verbose)
+    except Exception as e:  # pragma: no cover - defensive
+        if verbose:
+            print(f"[w4a8_fp8_wmma] WNA16 MoE hook not installed: {e}")
+
     return True

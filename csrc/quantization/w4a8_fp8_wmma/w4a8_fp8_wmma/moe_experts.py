@@ -209,6 +209,34 @@ def _ct_moe_to_op_layout(
     return torch.stack(wl).contiguous(), torch.stack(sl).contiguous()
 
 
+# --------------------------------------------------------------------------- #
+# MoeWNA16 weight conversion -> our grouped-op layout (zero-copy)
+# --------------------------------------------------------------------------- #
+# MoeWNA16Method (vllm/.../quantization/moe_wna16.py) is the WNA16 fallback for
+# AWQ/GPTQ MoE when AWQMoeMarlin is unsupported (the path Qwen3.6-35B-A3B takes
+# on gfx1201). Its weight LOADER (`convert_awq_tensor`) stores weights in a
+# de-AWQ'd STANDARD format, in uint8 (2 nibbles/byte):
+#   w13_qweight (E, N, K//2) uint8, packed-2-along-K (LAST dim, natural order)
+#   w13_qzeros  (E, N//2, K//g) uint8, packed-2-along-N (DIM 1)
+#   w13_scales  (E, N, K//g)
+# qweight is K-packed on the last dim -> a zero-copy `.view(int32)` yields our op
+# layout (E, N, K//8). qzeros is N-packed on DIM 1 (not last) -> a flat view would
+# wrongly collapse K, so combine 4 consecutive N-bytes into one int32 to get
+# (E, N//8, K//g) (op convention: int32[n8] nibble j = zp of output 8*n8+j).
+# AWQ zeros are raw zp (dequant (q-zp)*scale), matching the op + the validated
+# dense AWQ path. has_zp=False (GPTQ-sym) -> z=None, implicit uint4b8 zp=8.
+def _wna16_moe_to_op_layout(qweight_u8, scales, qzeros_u8):
+    w = qweight_u8.contiguous().view(torch.int32)            # (E, N, K//8)
+    s = scales if scales.dtype == torch.float16 else scales.to(torch.float16)
+    z = None
+    if qzeros_u8 is not None:
+        E, Nh, Kg = qzeros_u8.shape                          # Nh = N//2
+        zi = qzeros_u8.contiguous().to(torch.int32).reshape(E, Nh // 4, 4, Kg)
+        z = (zi[:, :, 0, :] | (zi[:, :, 1, :] << 8)
+             | (zi[:, :, 2, :] << 16) | (zi[:, :, 3, :] << 24)).contiguous()
+    return w, s, z
+
+
 def _supported_group_size(gs: int) -> bool:
     return gs is not None and gs >= 16 and gs <= 128 and gs % 16 == 0
 
@@ -676,4 +704,94 @@ def register_moe_ct(verbose: bool = True) -> bool:
     if verbose:
         print("[w4a8_fp8_wmma] CT MoE hook installed (gfx12x): symmetric int4 "
               "experts -> grouped FP8-WMMA; AWQ/GPTQ/Marlin untouched")
+    return True
+
+
+# --------------------------------------------------------------------------- #
+# MoeWNA16 MoE hook (the path Qwen3.6-35B-A3B + most AWQ/GPTQ MoE take on gfx1201)
+# --------------------------------------------------------------------------- #
+# When an AWQ/compressed-tensors int4 MoE is NOT supported by AWQMoeMarlin (the
+# usual case on gfx1201), vLLM falls back to `MoeWNA16Method` whose monolithic
+# `apply` runs the Triton `fused_experts`. We patch its process_weights (zero-copy
+# view of the standard-format weights into our op layout) + apply (our grouped op).
+_MOE_WNA16_REGISTERED = False
+_WNA16_OVERRIDE_LOGGED = False
+
+
+def register_moe_wna16(verbose: bool = True) -> bool:
+    """Route int4 MoeWNA16 MoE expert layers on gfx12x (AWQ/GPTQ fallback path) to
+    our grouped FP8-WMMA kernel by patching `MoeWNA16Method` (process + apply).
+    Idempotent; no-op off gfx12x / disabled / unsupported (then stock Triton)."""
+    global _MOE_WNA16_REGISTERED
+    if _MOE_WNA16_REGISTERED:
+        return True
+    if not _moe_enabled():
+        if verbose:
+            print("[w4a8_fp8_wmma] WNA16 MoE disabled via env")
+        return False
+    if not _on_gfx12x():
+        if verbose:
+            print("[w4a8_fp8_wmma] WNA16 MoE: not gfx12x, leaving on Triton")
+        return False
+
+    import w4a8_fp8_wmma  # noqa: F401
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Method
+
+    _orig_process = MoeWNA16Method.process_weights_after_loading
+    _orig_apply = MoeWNA16Method.apply
+
+    def _patched_process(self, layer):
+        eng = False
+        try:
+            eng = (self.quant_config.weight_bits == 4
+                   and _supported_group_size(layer.group_size))
+        except Exception:
+            eng = False
+        self._w4a8_wna16 = eng
+        # Always run the stock process first (it may finalize params); cheap.
+        _orig_process(self, layer)
+        if not eng:
+            return
+        has_zp = bool(getattr(self.quant_config, "has_zp", False))
+        w13, w13_s, w13_z = _wna16_moe_to_op_layout(
+            layer.w13_qweight.data, layer.w13_scales.data,
+            layer.w13_qzeros.data if has_zp else None)
+        w2, w2_s, w2_z = _wna16_moe_to_op_layout(
+            layer.w2_qweight.data, layer.w2_scales.data,
+            layer.w2_qzeros.data if has_zp else None)
+        # views share storage with the (u8) params -> zero extra memory.
+        layer._w4a8_w13, layer._w4a8_w2 = w13, w2
+        layer._w4a8_w13s, layer._w4a8_w2s = w13_s, w2_s
+        layer._w4a8_w13z, layer._w4a8_w2z = w13_z, w2_z
+        global _WNA16_OVERRIDE_LOGGED
+        if verbose and not _WNA16_OVERRIDE_LOGGED:
+            _WNA16_OVERRIDE_LOGGED = True
+            print("[w4a8_fp8_wmma] WNA16 MoE -> grouped FP8-WMMA "
+                  f"(int4 g={layer.group_size} has_zp={has_zp}); Triton bypassed")
+
+    def _patched_apply(self, layer, x, topk_weights, topk_ids,
+                       shared_experts, shared_experts_input):
+        if not getattr(self, "_w4a8_wna16", False):
+            return _orig_apply(self, layer, x, topk_weights, topk_ids,
+                               shared_experts, shared_experts_input)
+        act = layer.activation
+        if not isinstance(act, MoEActivation):
+            act = MoEActivation.from_str(str(act))
+        x2 = x.reshape(-1, x.shape[-1])
+        out = _run_grouped_moe(
+            x2, layer._w4a8_w13, layer._w4a8_w2, layer._w4a8_w13s,
+            layer._w4a8_w2s, layer._w4a8_w13z, layer._w4a8_w2z,
+            topk_weights, topk_ids, act, layer.global_num_experts,
+            layer.expert_map, layer.apply_router_weight_on_input,
+            _moe_version(), out_dtype=x.dtype)
+        return out.reshape(x.shape[:-1] + (out.shape[-1],))
+
+    MoeWNA16Method.process_weights_after_loading = _patched_process
+    MoeWNA16Method.apply = _patched_apply
+
+    _MOE_WNA16_REGISTERED = True
+    if verbose:
+        print("[w4a8_fp8_wmma] WNA16 MoE hook installed (gfx12x): int4 AWQ/GPTQ "
+              "fallback experts -> grouped FP8-WMMA; Marlin untouched")
     return True
