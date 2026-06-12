@@ -151,8 +151,159 @@ def _awq_moe_to_op_layout(
             torch.stack(zp_l).contiguous())
 
 
+# --------------------------------------------------------------------------- #
+# compressed-tensors MoE weight conversion -> our grouped-op layout
+# --------------------------------------------------------------------------- #
+# compressed-tensors pack-quantized MoE weights are GPTQ-convention (packed
+# along the INPUT dim K, natural nibble order: nibble j = input row k8*pf+j),
+# UNLIKE AWQ (packed along output, reverse bit order). Symmetric int4 is
+# uint4b8 (stored q in [0,15] = signed (q-8)); the op's symmetric mode applies
+# the implicit zp=8, so the converter just repacks the nibbles into (N, K//pf)
+# and transposes the scales -- the SAME convention the dense GPTQ path was
+# validated against (vllm_adapter._process_weights_after_loading GPTQ branch).
+def _ct_to_op_layout_single(
+    qw_e: torch.Tensor,   # (K//pf, N) int32, GPTQ-packed along K, natural order
+    sc_e: torch.Tensor,   # (K//g, N)
+    pf: int,
+    size_bits: int,
+    shifts: torch.Tensor,  # (pf,) int32 = [0, b, 2b, ...]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert ONE expert's compressed-tensors (GPTQ-style) tensors to our op
+    layout. Per-expert to bound transient unpacked-weight memory."""
+    mask = (1 << size_bits) - 1
+    Kp, N = qw_e.shape
+    K = Kp * pf
+    dev = qw_e.device
+
+    # unpack (K//pf, N) -> (K//pf, pf, N) -> (K, N): nibble j of group k8 is the
+    # input channel k8*pf + j (natural order).
+    uw = (qw_e.unsqueeze(1) >> shifts.view(1, pf, 1)) & mask   # (K//pf, pf, N)
+    uw = uw.reshape(K, N)                                       # (K, N)
+    w_kn = uw.t().contiguous().to(torch.int32)                 # (N, K)
+    # repack along K (input), standard nibble order: nibble j = input k8*pf + j
+    w_packed = torch.zeros((N, K // pf), dtype=torch.int32, device=dev)
+    for j in range(pf):
+        w_packed |= (w_kn[:, j::pf] & mask) << (j * size_bits)
+
+    scales_op = sc_e.t().contiguous().to(torch.float16)        # (N, K//g)
+    return w_packed, scales_op
+
+
+def _ct_moe_to_op_layout(
+    qweight: torch.Tensor,  # (E, K//pf, N) int32, GPTQ-packed (uint4b8, symmetric)
+    scales: torch.Tensor,   # (E, K//g, N)
+    size_bits: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batched (looped over E) compressed-tensors -> our op layout. Returns
+    w_packed (E, N, K//pf) int32, scales (E, N, K//g) fp16. Symmetric only
+    (no zeros; the op uses the implicit uint4b8 zp=8)."""
+    pf = 32 // size_bits
+    E = qweight.shape[0]
+    dev = qweight.device
+    shifts = torch.arange(0, 32, size_bits, dtype=torch.int32, device=dev)
+    wl, sl = [], []
+    for e in range(E):
+        w, s = _ct_to_op_layout_single(qweight[e], scales[e], pf, size_bits, shifts)
+        wl.append(w)
+        sl.append(s)
+    return torch.stack(wl).contiguous(), torch.stack(sl).contiguous()
+
+
 def _supported_group_size(gs: int) -> bool:
     return gs is not None and gs >= 16 and gs <= 128 and gs % 16 == 0
+
+
+# --------------------------------------------------------------------------- #
+# shared grouped-MoE composition (used by BOTH the modular AWQ experts and the
+# monolithic compressed-tensors hook)
+# --------------------------------------------------------------------------- #
+def _run_grouped_moe(x, w1, w2, w1_s, w2_s, w1_zp, w2_zp,
+                     topk_weights, topk_ids, activation,
+                     global_num_experts, expert_map,
+                     apply_router_weight_on_input, version, out_dtype=None):
+    """Compose the whole gated MoE from the one grouped FP8-WMMA op and return
+    the final ``(M, K)`` output (already topk-weighted + reduced).
+
+    moe_align -> grouped GEMM(w1, gather x by sorted//top_k) -> silu_and_mul ->
+    grouped GEMM(w2, identity-gather top_k=1) -> fp32 topk scatter-reduce.
+
+    ``activation`` is a ``MoEActivation`` (gated). ``w*_zp`` may be ``None`` for
+    symmetric weights (the op then uses the implicit uint4b8 zp=8). Weights are
+    in our op layout: w1 ``(E, 2*inter, K//8)``, w2 ``(E, K, inter//8)``,
+    scales ``(E, N, K//g)``. This is the single validated implementation
+    (``test_moe_experts.py`` mirrors it; 11/11 on gfx1201)."""
+    import w4a8_fp8_wmma
+    from vllm.model_executor.layers.fused_moe.activation import apply_moe_activation
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+
+    mmq = w4a8_fp8_wmma.mmq_fp8_moe_gemm
+    M = x.size(0)
+    K = x.size(-1)
+    top_k = topk_ids.size(1)
+    E_local = w1.size(0)
+    dev = x.device
+    if out_dtype is None:
+        out_dtype = x.dtype
+
+    # The op requires fp16 scales; convert defensively (no-op if already fp16).
+    if w1_s.dtype != torch.float16:
+        w1_s = w1_s.to(torch.float16)
+    if w2_s.dtype != torch.float16:
+        w2_s = w2_s.to(torch.float16)
+    if w1_zp is None:
+        w1_zp = torch.empty(0, dtype=torch.int32, device=dev)
+    if w2_zp is None:
+        w2_zp = torch.empty(0, dtype=torch.int32, device=dev)
+
+    block_m = _choose_block_m(M, top_k, E_local)
+    # pad_sorted_ids=True rounds the sorted_ids length up to a multiple of
+    # block_m (the op binding needs P % block_m == 0 and exactly P/block_m
+    # blocks). The trailing rows past num_tokens_post_padded (ntp) are left
+    # uninitialised by the C op, so every consumer masks rows by (row < ntp).
+    sorted_ids, expert_ids, ntp = moe_align_block_size(
+        topk_ids, block_m, global_num_experts, expert_map,
+        pad_sorted_ids=True, ignore_invalid_experts=True)
+    P = sorted_ids.size(0)
+
+    x_in = x
+    if apply_router_weight_on_input:
+        assert top_k == 1, "router-weight-on-input requires top_k==1"
+        x_in = x_in * topk_weights.reshape(M, 1).to(x_in.dtype)
+    x16 = x_in.to(torch.float16) if x_in.dtype != torch.float16 else x_in
+    x16 = x16.contiguous()
+
+    # gemm1 (w13): padded-sorted (P, 2*inter)
+    out1 = mmq(x16, w1, w1_s, sorted_ids, expert_ids, ntp,
+               top_k, block_m, version=version, w_zeros=w1_zp)
+
+    # gate * up -> (P, inter)
+    act_dim = out1.size(1) // 2 if activation.is_gated else out1.size(1)
+    buf2 = torch.empty((P, act_dim), dtype=torch.float16, device=dev)
+    apply_moe_activation(activation, buf2, out1)
+
+    # gemm2 (w2): identity-gather (each padded row is its own activation, so
+    # top_k=1 and the gather index = row). Real rows: sorted_ids < num_valid AND
+    # row < ntp; others get sentinel >= P so the op skips them.
+    num_valid = M * top_k
+    row_idx = torch.arange(P, dtype=torch.int32, device=dev)
+    valid = (sorted_ids < num_valid) & (row_idx < ntp)
+    ident = torch.where(
+        valid, row_idx, torch.full((P,), P, dtype=torch.int32, device=dev))
+    out2 = mmq(buf2, w2, w2_s, ident, expert_ids, ntp,
+               1, block_m, version=version, w_zeros=w2_zp)
+
+    # scatter-reduce over tokens, weighted by topk_weights, fp32 accumulate
+    slots = sorted_ids[valid].long()
+    tokens = slots // top_k
+    contrib = out2[valid].to(torch.float32)
+    if not apply_router_weight_on_input:
+        w = topk_weights.reshape(-1)[slots].to(torch.float32).unsqueeze(1)
+        contrib = contrib * w
+    acc = torch.zeros((M, K), dtype=torch.float32, device=dev)
+    acc.index_add_(0, tokens, contrib)
+    return acc.to(out_dtype)
 
 
 # --------------------------------------------------------------------------- #
@@ -166,15 +317,19 @@ def _build_experts_class():
     from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
         TopKWeightAndReduceNoOP,
     )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kInt4Static,
-        kInt4Static32,
-        kInt4Static32Asym,
-        kInt4StaticAsym,
-    )
+    from vllm.model_executor.layers.quantization.utils import quant_utils as _qu
     from vllm.platforms import current_platform
 
-    _SUPPORTED_W = {kInt4Static, kInt4Static32, kInt4StaticAsym, kInt4Static32Asym}
+    # The AWQ MoE oracle passes kInt4Static; newer vLLMs also expose g32/asym
+    # variants. Accept whichever THIS vLLM build defines — only kInt4Static is
+    # guaranteed (e.g. vllm 0.21.1 has just that one). Our override path bypasses
+    # the oracle, so this set only gates the (then-unused) _supports_quant_scheme.
+    _SUPPORTED_W = {
+        getattr(_qu, _n)
+        for _n in ("kInt4Static", "kInt4Static32",
+                   "kInt4StaticAsym", "kInt4Static32Asym")
+        if hasattr(_qu, _n)
+    }
 
     class W4A8Fp8WmmaExperts(mk.FusedMoEExpertsModular):
         """RDNA4 FP8-WMMA grouped GEMM experts for AWQ-4bit (uint4 + zero points)."""
@@ -244,85 +399,14 @@ def _build_experts_class():
                   activation, global_num_experts, expert_map, a1q_scale, a2_scale,
                   workspace13, workspace2, expert_tokens_meta,
                   apply_router_weight_on_input):
-            import w4a8_fp8_wmma
-            from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
-                moe_align_block_size,
-            )
-
-            # Python wrapper: (x, w_packed, scales, sorted_token_ids, expert_ids,
-            # num_tokens_post_padded, top_k, block_m, version=, w_zeros=). It
-            # reorders w_zeros into the raw op's 4th-arg slot for us.
-            mmq = w4a8_fp8_wmma.mmq_fp8_moe_gemm
-            M = hidden_states.size(0)
-            K = hidden_states.size(-1)
-            top_k = topk_ids.size(1)
-            E_local = w1.size(0)
-            dev = hidden_states.device
-            version = _moe_version()
-
-            # The op requires fp16 scales; convert defensively (no-op if already
-            # fp16) so a bf16-stored scale tensor still works.
-            w1_s = self.w1_scale
-            w2_s = self.w2_scale
-            if w1_s.dtype != torch.float16:
-                w1_s = w1_s.to(torch.float16)
-            if w2_s.dtype != torch.float16:
-                w2_s = w2_s.to(torch.float16)
-            w1_zp = self.w1_zp if self.w1_zp is not None else \
-                torch.empty(0, dtype=torch.int32, device=dev)
-            w2_zp = self.w2_zp if self.w2_zp is not None else \
-                torch.empty(0, dtype=torch.int32, device=dev)
-
-            block_m = _choose_block_m(M, top_k, E_local)
-            # pad_sorted_ids=True rounds the sorted_ids length up to a multiple
-            # of block_m, which our op's binding requires (P % block_m == 0 and
-            # expert_ids has exactly P/block_m blocks). The trailing rows beyond
-            # num_tokens_post_padded (ntp) are left uninitialised by the C op, so
-            # every consumer below also masks rows by (row < ntp).
-            sorted_ids, expert_ids, ntp = moe_align_block_size(
-                topk_ids, block_m, global_num_experts, expert_map,
-                pad_sorted_ids=True, ignore_invalid_experts=True)
-            P = sorted_ids.size(0)
-
-            x = hidden_states
-            if apply_router_weight_on_input:
-                assert top_k == 1, "router-weight-on-input requires top_k==1"
-                x = x * topk_weights.reshape(M, 1).to(x.dtype)
-            x16 = x.to(torch.float16) if x.dtype != torch.float16 else x
-            x16 = x16.contiguous()
-
-            # gemm1 (w13): padded-sorted (P, 2*inter)
-            out1 = mmq(x16, w1, w1_s, sorted_ids, expert_ids, ntp,
-                       top_k, block_m, version=version, w_zeros=w1_zp)
-
-            # gate * up -> (P, inter)
-            act_dim = self.adjust_N_for_activation(out1.size(1), activation)
-            buf2 = torch.empty((P, act_dim), dtype=torch.float16, device=dev)
-            self.activation(activation, buf2, out1)
-
-            # gemm2 (w2): identity-gather (each padded row is its own activation,
-            # so top_k=1 and the gather index = row). A row is "real" iff it is a
-            # non-sentinel token (sorted_ids < num_valid) AND within ntp (the C op
-            # leaves [ntp, P) uninitialised). Non-real rows get a sentinel (>= P)
-            # so the op skips them rather than reading garbage gemm1 padding rows.
-            num_valid = M * top_k
-            row_idx = torch.arange(P, dtype=torch.int32, device=dev)
-            valid = (sorted_ids < num_valid) & (row_idx < ntp)
-            ident = torch.where(
-                valid, row_idx, torch.full((P,), P, dtype=torch.int32, device=dev))
-            out2 = mmq(buf2, w2, w2_s, ident, expert_ids, ntp,
-                       1, block_m, version=version, w_zeros=w2_zp)
-
-            # scatter-reduce over tokens, weighted by topk_weights, fp32 accumulate
-            slots = sorted_ids[valid].long()
-            tokens = slots // top_k
-            contrib = out2[valid].to(torch.float32)
-            if not apply_router_weight_on_input:
-                w = topk_weights.reshape(-1)[slots].to(torch.float32).unsqueeze(1)
-                contrib = contrib * w
-            acc = torch.zeros((M, K), dtype=torch.float32, device=dev)
-            acc.index_add_(0, tokens, contrib)
-            output.copy_(acc.to(output.dtype))
+            # Whole gated MoE from the one grouped op (shared impl). w*_zp may be
+            # None for symmetric. self.w1_scale/w1_zp come from the quant_config.
+            out = _run_grouped_moe(
+                hidden_states, w1, w2, self.w1_scale, self.w2_scale,
+                self.w1_zp, self.w2_zp, topk_weights, topk_ids, activation,
+                global_num_experts, expert_map, apply_router_weight_on_input,
+                _moe_version(), out_dtype=output.dtype)
+            output.copy_(out)
 
     return W4A8Fp8WmmaExperts
 
@@ -480,4 +564,116 @@ def register_moe(verbose: bool = True) -> bool:
     if verbose:
         print("[w4a8_fp8_wmma] AWQ MoE hook installed (gfx12x): supported "
               "AWQ-4bit asym experts -> grouped FP8-WMMA; GPTQ/CT untouched")
+    return True
+
+
+# --------------------------------------------------------------------------- #
+# compressed-tensors MoE hook (the real target models, e.g. Qwen3.6-35B-A3B)
+# --------------------------------------------------------------------------- #
+# On gfx1201 an int4 compressed-tensors MoE does NOT use the modular oracle /
+# Marlin path: `rocm_moe.is_supported` is gfx1100-only, so it lands on the
+# monolithic `CompressedTensorsWNA16MoEMethod` (its `apply` calls the Triton
+# `fused_experts`). That class is ALWAYS symmetric group int4/int8 and has no
+# `experts_cls` to override -- so unlike the AWQ hook we patch its
+# `process_weights_after_loading` (convert weights to our op layout) and `apply`
+# (run our grouped-op composition) directly. GPTQ/AWQ/Marlin paths are untouched.
+_MOE_CT_REGISTERED = False
+_CT_OVERRIDE_LOGGED = False
+
+
+def register_moe_ct(verbose: bool = True) -> bool:
+    """Route symmetric int4 compressed-tensors MoE expert layers on gfx12x to our
+    grouped FP8-WMMA kernel by patching `CompressedTensorsWNA16MoEMethod`
+    (process_weights_after_loading + apply). Idempotent; no-op off gfx12x /
+    disabled / unsupported config (then the stock Triton path runs)."""
+    global _MOE_CT_REGISTERED
+    if _MOE_CT_REGISTERED:
+        return True
+    if not _moe_enabled():
+        if verbose:
+            print("[w4a8_fp8_wmma] CT MoE disabled via env")
+        return False
+    if not _on_gfx12x():
+        if verbose:
+            print("[w4a8_fp8_wmma] CT MoE: not gfx12x, leaving on Triton")
+        return False
+
+    import w4a8_fp8_wmma  # noqa: F401  (ensure the op is loaded)
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16 import (  # noqa: E501
+        CompressedTensorsWNA16MoEMethod,
+    )
+
+    _orig_process = CompressedTensorsWNA16MoEMethod.process_weights_after_loading
+    _orig_apply = CompressedTensorsWNA16MoEMethod.apply
+
+    def _engage(method) -> bool:
+        # This class is always symmetric group quant; we additionally need
+        # 4-bit + a supported group size. Anything else stays on Triton.
+        try:
+            return (method.num_bits == 4
+                    and method.strategy == "group"
+                    and _supported_group_size(method.group_size))
+        except Exception:
+            return False
+
+    def _patched_process(self, layer):
+        self._w4a8_ct = _engage(self)
+        if not self._w4a8_ct:
+            return _orig_process(self, layer)
+        # Registered (pre-process) layout, GPTQ-convention packed along K:
+        #   w13_weight_packed (E, hidden//8, 2*inter)  scale (E, hidden//g, 2*inter)
+        #   w2_weight_packed  (E, inter//8, hidden)     scale (E, inter//g, hidden)
+        # Convert each to our op layout (E, N, K//8) / (E, N, K//g) fp16.
+        w13 = layer.w13_weight_packed.data
+        w2 = layer.w2_weight_packed.data
+        w13_s = layer.w13_weight_scale.data
+        w2_s = layer.w2_weight_scale.data
+        w13_p, w13_sp = _ct_moe_to_op_layout(w13, w13_s)
+        w2_p, w2_sp = _ct_moe_to_op_layout(w2, w2_s)
+        layer._w4a8_ct_w13 = w13_p
+        layer._w4a8_ct_w2 = w2_p
+        layer._w4a8_ct_w13_s = w13_sp
+        layer._w4a8_ct_w2_s = w2_sp
+        # Free the source packed weights/scales (we hold converted copies); keep
+        # the Parameter objects registered so nothing iterating params crashes.
+        for nm in ("w13_weight_packed", "w2_weight_packed",
+                   "w13_weight_scale", "w2_weight_scale"):
+            p = getattr(layer, nm, None)
+            if p is not None and hasattr(p, "data"):
+                p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+        global _CT_OVERRIDE_LOGGED
+        if verbose and not _CT_OVERRIDE_LOGGED:
+            _CT_OVERRIDE_LOGGED = True
+            print("[w4a8_fp8_wmma] CT MoE -> grouped FP8-WMMA "
+                  f"(symmetric int4 g={self.group_size}); Triton bypassed")
+
+    def _patched_apply(self, layer, x, topk_weights, topk_ids,
+                       shared_experts, shared_experts_input):
+        if not getattr(self, "_w4a8_ct", False):
+            return _orig_apply(self, layer, x, topk_weights, topk_ids,
+                               shared_experts, shared_experts_input)
+        act = layer.activation
+        if not isinstance(act, MoEActivation):
+            act = MoEActivation.from_str(str(act))
+        x2 = x.reshape(-1, x.shape[-1])
+        # Symmetric -> w*_zp=None (op uses the implicit uint4b8 zp=8).
+        # NOTE: shared_experts are NOT applied here -- the stock apply also does
+        # not fold them into the expert GEMM (the layer handles them). TODO:
+        # confirm e2e for shared-expert models.
+        out = _run_grouped_moe(
+            x2, layer._w4a8_ct_w13, layer._w4a8_ct_w2,
+            layer._w4a8_ct_w13_s, layer._w4a8_ct_w2_s, None, None,
+            topk_weights, topk_ids, act, layer.global_num_experts,
+            layer.expert_map, layer.apply_router_weight_on_input,
+            _moe_version(), out_dtype=x.dtype)
+        return out.reshape(x.shape[:-1] + (out.shape[-1],))
+
+    CompressedTensorsWNA16MoEMethod.process_weights_after_loading = _patched_process
+    CompressedTensorsWNA16MoEMethod.apply = _patched_apply
+
+    _MOE_CT_REGISTERED = True
+    if verbose:
+        print("[w4a8_fp8_wmma] CT MoE hook installed (gfx12x): symmetric int4 "
+              "experts -> grouped FP8-WMMA; AWQ/GPTQ/Marlin untouched")
     return True

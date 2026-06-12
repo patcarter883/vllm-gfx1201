@@ -57,4 +57,14 @@ def register(verbose: bool = True) -> bool:
         if verbose:
             print(f"[w4a8_fp8_wmma] MoE hook not installed: {e}")
 
+    # Compressed-tensors MoE (the real target models, e.g. Qwen3.6-35B-A3B):
+    # patches CompressedTensorsWNA16MoEMethod. Separate try/except so a failure
+    # here can't break the AWQ or dense paths.
+    try:
+        from w4a8_fp8_wmma.moe_experts import register_moe_ct
+        register_moe_ct(verbose=verbose)
+    except Exception as e:  # pragma: no cover - defensive
+        if verbose:
+            print(f"[w4a8_fp8_wmma] CT MoE hook not installed: {e}")
+
     return True
