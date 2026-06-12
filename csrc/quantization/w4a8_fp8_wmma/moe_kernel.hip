@@ -183,7 +183,9 @@ using v2i_t = int __attribute__((ext_vector_type(2)));
 using v8f_t = float __attribute__((ext_vector_type(8)));
 constexpr int MV5_BN = 64;
 constexpr int MV5_NFRAG = MV5_BN / 16;     // N-fragments per warp
-constexpr int MV5_MAX_WARPS = 4;           // block_m up to 64
+constexpr int MV5_MAX_WARPS = 8;           // block_m up to 128 (8 warps)
+constexpr int MV5_MAX_BM = 128;
+constexpr int LDS_PAD = 8;                 // bank-conflict pad on the K stride
 
 template<bool SCATTER>
 __global__ void __launch_bounds__(MV5_MAX_WARPS * 32) moe_gemm_v5_kernel(
@@ -227,11 +229,13 @@ __global__ void __launch_bounds__(MV5_MAX_WARPS * 32) moe_gemm_v5_kernel(
                       ? w_zeros + (long)e * (N / 8) * num_groups : nullptr;
 
     const int BK = group_size;
-    constexpr int LDS_PAD = 8;
     const int LDSBK = BK + LDS_PAD;
-    // A_tile: block_m rows; B_tile: MV5_BN cols. Sized for max block_m=64.
-    __shared__ unsigned char A_tile[64 * (MAX_GROUP_SIZE + LDS_PAD)];
-    __shared__ unsigned char B_tile[MV5_BN * (MAX_GROUP_SIZE + LDS_PAD)];
+    // Dynamic LDS sized for the ACTUAL (block_m, group_size) at launch: A_tile
+    // (block_m rows) then B_tile (MV5_BN cols). Avoids over-allocating for the
+    // MAX_GROUP_SIZE/MAX_BM worst case, which crushes occupancy for g=32 tiles.
+    extern __shared__ unsigned char smem[];
+    unsigned char* A_tile = smem;
+    unsigned char* B_tile = smem + block_m * LDSBK;
 
     float running[MV5_NFRAG][8];
     #pragma unroll
@@ -368,9 +372,10 @@ static void run_moe_gemm(
     const int* wq = w_packed.data_ptr<int>();
 
     if (version == 5) {
-        dim3 block(MV5_MAX_WARPS * 32);
+        dim3 block((block_m / WMMA_DIM) * 32);   // exactly block_m/16 warps
         dim3 grid((N + MV5_BN - 1) / MV5_BN, P / block_m);
-        moe_gemm_v5_kernel<SCATTER><<<grid, block, 0, stream>>>(
+        size_t smem = (size_t)(block_m + MV5_BN) * (group_size + LDS_PAD);
+        moe_gemm_v5_kernel<SCATTER><<<grid, block, smem, stream>>>(
             xf, asc, wq, wsc, wz, sti, eid, ntp, out, T, N, K, group_size,
             top_k, block_m, num_valid_tokens, output_scatter, topk_weights,
             out_top_k);
@@ -405,8 +410,8 @@ void launch_mmq_fp8_moe_gemm_gfx1201(
     TORCH_CHECK(group_size % WMMA_DIM == 0 && group_size <= MAX_GROUP_SIZE,
                 "group_size must be mult of 16 and <=128; got ", group_size);
     if (version == 5)
-        TORCH_CHECK(block_m % WMMA_DIM == 0 && block_m <= 64,
-                    "v5 block_m must be mult of 16 and <=64; got ", block_m);
+        TORCH_CHECK(block_m % WMMA_DIM == 0 && block_m <= 128,
+                    "v5 block_m must be mult of 16 and <=128; got ", block_m);
     const int* wz = (w_zeros.defined() && w_zeros.numel() > 0)
                     ? w_zeros.data_ptr<int>() : nullptr;
     run_moe_gemm</*SCATTER=*/false>(
@@ -441,8 +446,8 @@ void launch_mmq_fp8_moe_gemm_scatter_gfx1201(
     TORCH_CHECK(group_size % WMMA_DIM == 0 && group_size <= MAX_GROUP_SIZE,
                 "group_size must be mult of 16 and <=128; got ", group_size);
     if (version == 5)
-        TORCH_CHECK(block_m % WMMA_DIM == 0 && block_m <= 64,
-                    "v5 block_m must be mult of 16 and <=64; got ", block_m);
+        TORCH_CHECK(block_m % WMMA_DIM == 0 && block_m <= 128,
+                    "v5 block_m must be mult of 16 and <=128; got ", block_m);
     const int* wz = (w_zeros.defined() && w_zeros.numel() > 0)
                     ? w_zeros.data_ptr<int>() : nullptr;
     run_moe_gemm</*SCATTER=*/true>(

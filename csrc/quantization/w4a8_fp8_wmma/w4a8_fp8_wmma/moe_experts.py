@@ -70,24 +70,26 @@ def _moe_version() -> int:
 
 def _moe_min_m() -> int:
     """M-adaptive dispatch threshold: route batches with M < this to the stock
-    Triton MoE (decode regime, where our padded-sorted grouped op pays an ~8x
-    block-padding penalty at low occupancy + a torch-level scatter), and use our
-    FP8-WMMA grouped op only for M >= this (large-M prefill, compute-bound, ~12%
-    padding waste, where we win). Mirrors the dense path's crossover so the MoE
-    pathway is always >= stock. Tunable; 0 forces our op for all M."""
-    return int(os.environ.get("VLLM_ROCM_W4A8_FP8_WMMA_MOE_MIN_M", "512"))
+    Triton MoE (tiny-decode regime), and use our FP8-WMMA grouped op for M >=
+    this. Mirrors the dense path's crossover so the MoE pathway is always >=
+    stock. Tunable; 0 forces our op for all M. Default 64: micro-bench (block_m=64
+    + dynamic LDS) shows we beat stock moe_wna16 at M>=64 (~0.84-0.98x) and only
+    lose at very small decode batches (M<=32)."""
+    return int(os.environ.get("VLLM_ROCM_W4A8_FP8_WMMA_MOE_MIN_M", "64"))
 
 
 def _choose_block_m(M: int, top_k: int, num_experts: int) -> int:
-    """moe_align block size = our v5 tile M (16/32/64). Pick the smallest that
-    keeps per-expert occupancy reasonable, mirroring fused_marlin_moe's heuristic
-    but constrained to our kernel's allowed tile sizes."""
-    block_m = 64
-    for bm in (16, 32, 64):
-        block_m = bm
-        if num_experts > 0 and M * top_k / num_experts / bm < 0.9:
-            break
-    return block_m
+    """moe_align block size = our v5 tile M. block_m/16 = warps/block, so larger
+    block_m -> higher occupancy (but more padding at low per-expert load). Env
+    override VLLM_ROCM_W4A8_FP8_WMMA_MOE_BLOCK_M forces a fixed value (tuning)."""
+    env = os.environ.get("VLLM_ROCM_W4A8_FP8_WMMA_MOE_BLOCK_M")
+    if env:
+        return int(env)
+    # Occupancy-first: block_m=64 = 4 warps/block, which dominates the per-expert
+    # padding cost in micro-benchmarks (we win at M=64-512 with bm=64 but lose
+    # with bm=16/32). The dispatch routes tiny-M decode to the stock kernel, so
+    # the engaged path always has enough rows to justify the largest tile.
+    return 64
 
 
 # --------------------------------------------------------------------------- #
